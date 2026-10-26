@@ -426,3 +426,69 @@ describe("exposição anônima de workflows", () => {
     expect(r2.probed).toBe(3);
   });
 });
+
+describe("escrita de design: metadata espalhada e id_counter", () => {
+  it("espalha o metadata no change (como o editor) e aceita a entrada id_counter", async () => {
+    const bodies: any[] = [];
+    const fetchImpl: FetchLike = async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify({ last_change: "9" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const s = realSession(fetchImpl);
+    await s.writeDesign(
+      [{ path: "pages.AAW.properties.x", value: { name: "y" }, metadata: { intent: "test", version_control_api_version: 3 } }],
+      { idCounter: 10621913 },
+    );
+    const change = bodies[0].changes[0];
+    expect(change.metadata).toBeUndefined(); // não é mais aninhado
+    expect(change.intent).toBe("test");
+    expect(change.version_control_api_version).toBe(3);
+    expect(change.session_id).toBeTruthy();
+    // a entrada do contador é a última, no formato do editor
+    expect(bodies[0].changes[1]).toEqual({ type: "id_counter", value: 10621913 });
+  });
+
+  it("aloca ids pelo protocolo do editor (check_count → set_count)", async () => {
+    const calls: Array<{ url: string; body?: any }> = [];
+    const fetchImpl: FetchLike = async (url, init) => {
+      calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      if (String(url).includes("check_count")) {
+        return new Response(JSON.stringify({ id_counter: 10621907, editor_id: 3 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (String(url).includes("set_count")) {
+        return new Response(JSON.stringify({ id_counter: 10621913 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 200 });
+    };
+    const s = realSession(fetchImpl);
+    const ids = await s.allocateIds(2);
+    expect(ids).toHaveLength(2);
+    // sufixo do editor_id próprio da bridge
+    expect(ids[0]!.endsWith("3")).toBe(true);
+    expect(ids[0]).not.toBe(ids[1]);
+    expect(calls.some((c) => c.url.includes("check_count"))).toBe(true);
+    expect(calls.find((c) => c.url.includes("set_count"))?.body).toMatchObject({ appname: "comprover", count: 10621913 });
+    expect(s.reservedUidCount()).toBe(10621913);
+  });
+
+  it("recusa alocação sem as operações check_uids/set_uids no mapa", async () => {
+    const s = new BubbleEditorSession({
+      session: "meta_live_u2main=abc",
+      appId: "comprover",
+      appVersion: "test",
+      base: "https://scheduled.bubble.io",
+      ops: { read_design: { method: "POST", path: "/appeditor/load_multiple_paths/{app}/{version}" } },
+      http: { fetch: async () => new Response("{}", { status: 200 }) },
+    });
+    await expect(s.allocateIds(1)).rejects.toThrow(/check_uids e set_uids/);
+  });
+});

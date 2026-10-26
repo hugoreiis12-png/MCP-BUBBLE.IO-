@@ -206,6 +206,47 @@ versionado, porque o formato evolui junto com o editor.
 
 ---
 
+## 4.2 Alocação de ids de nós novos (medido no editor, 2026-10-25)
+
+Todo nó novo do design precisa de um id único — e o editor tem um protocolo
+próprio para isso (`lib-browser/lang/uids.js` + `short_uid`, extraídos do bundle
+`edit.js` e validados contra o app real):
+
+1. `POST /appeditor/check_count` com `{appname, browser_id}` → `{id_counter, editor_id}`.
+   O `editor_id` é **por browser_id** (cada cliente do editor ganha um sufixo
+   próprio — a bridge usa `browser_id=bubble-bridge-<pid>` e nunca colide com o
+   editor humano).
+2. O cliente reserva um lote de 6: usa os contadores `+4..+6` (os 3 primeiros
+   são pulados) e confirma com `POST /appeditor/set_count` `{appname, count}`.
+3. O id em si é `short_uid(contador, editor_id)`: base52 (`A-Za-z`) com faixas —
+   contador < 70304 → 3 dígitos (`AAW`); < 175.478.784 → 5 dígitos com offset
+   190.102.016 (o que dá o prefixo `b`…`y`, ex. `bTGbC`); acima, 10 dígitos.
+   O `editor_id` é anexado no fim (ex. `bTHLB0`, sufixo `0`).
+
+Verificação: `bTGbC` → contador 10.000.798; o `uid_counter` do export era
+10.017.510 — bate. A bridge implementa isso em `src/core/uid.ts` (`shortUid` +
+`UidAllocator`) e a escrita que cria nós carrega a entrada
+`{type: "id_counter", value}` no array `changes` — exatamente como o editor manda.
+
+Formatos de nó (referência: `.bubble` exportado + bundle):
+
+| Nó | Caminho | Forma |
+| --- | --- | --- |
+| Página | `pages.<id>` | `{type:"Page", id, name, properties:{width,height,fixed_width,new_responsive,element_version,title}, elements:{}}` |
+| Elemento | `pages.<id>.elements.<id>` | `{type, id, properties:{top,left,width,height,zindex,…}, default_name, elements?}` (filhos com `current_parent`) |
+| Backend workflow | `api.<id>` (APIEvent) | `{type:"APIEvent", properties:{wf_name, expose, auth_unecessary, parameters}, actions:{0:{type:"TriggerCustomEvent", custom_event:<CustomEvent>}}}` |
+| Corpo do workflow | `api.<id>` (CustomEvent) | `{type:"CustomEvent", properties:{event_name, parameters}, name, actions:{}}` |
+| Workflow de página | `pages.<id>.workflows.<id>` | `{type:"ButtonClicked"…, properties:{element_id}, id, actions:{}}` |
+
+Criar nó também exige os índices: `_index.id_to_path.<id>` = caminho do nó (e,
+para páginas, `_index.page_name_to_id`/`page_name_to_path`). As tools
+`bubble_page_create`, `bubble_page_element_add`, `bubble_workflow_api_create`,
+`bubble_workflow_api_edit` e `bubble_workflow_page_create` fazem tudo isso —
+validado end-to-end contra o app real em 2026-10-25 (criar → reler → conferir →
+apagar, sem resíduos).
+
+---
+
 ## 5. A brecha que apareceu no caminho: 163 workflows públicos
 
 O `/meta` expõe, para cada workflow, o flag `auth_unecessary`. No app real:

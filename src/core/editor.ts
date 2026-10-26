@@ -7,6 +7,14 @@
 
 import { requestJson, type HttpOptions } from "./http.js";
 import { BubbleApiError } from "./errors.js";
+import { UidAllocator, type EditorCount } from "./uid.js";
+
+/**
+ * User-Agent reproduzido do Chrome real em que a sessão do editor foi mintada.
+ * O `/appeditor/*` valida coerência de contexto; request sem UA de navegador recolhe 401.
+ */
+const BROWSER_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
 import { normalizeDesign, type DesignDocument } from "./design.js";
 
 /**
@@ -355,6 +363,11 @@ export const DEFAULT_EDITOR_OPS: EditorOps = {
   export_design: { method: "GET", path: "/appeditor/export/{version}/{app}.bubble" },
   changes: { method: "GET", path: "/appeditor/changes/{app}/{version}/{since}/{session}" },
   publish_design: { method: "POST", path: "/appeditor/deploy_new_code" },
+  // Alocação de ids de nós novos — o mesmo par que o editor usa
+  // (lib-browser/lang/uids.js). Sem isso, ids criados pela bridge podem
+  // colidir com os do editor humano.
+  check_uids: { method: "POST", path: "/appeditor/check_count" },
+  set_uids: { method: "POST", path: "/appeditor/set_count" },
 };
 
 /** Uma alteração de design a aplicar: caminho (forma humana) + valor. */
@@ -442,16 +455,32 @@ export class BubbleEditorSession {
   }
 
   /**
-   * Headers de credencial do editor.
-   *
-   * São dois: o cookie da sessão e o JWT do Firebase (`meta-firebase_workflow`).
-   * O editor recusa a chamada com 401 se faltar qualquer um dos dois.
-   */
-  private authHeaders(): Record<string, string> {
-    const headers: Record<string, string> = { Cookie: this.session };
-    if (this.firebaseToken) headers["meta-firebase_workflow"] = this.firebaseToken;
-    return headers;
-  }
+    /**
+     * Headers de credencial do editor.
+     *
+     * O `/appeditor/*` valida três coisas, na prática:
+     * 1. O cookie da sessão da conta (`meta_live_u2main` + o par `.sig` obrigatório);
+     * 2. Contexto de navegador (User-Agent, Origin/Referer, sec-fetch-*) — requisições
+     *    sem esses headers recolhem 401 ("User does not have permission") mesmo com
+     *    o cookie correto, comprovado por A/B com o mesmo cookie via curl;
+     * 3. O JWT do Firebase (`meta-firebase_workflow`) — exigido pelas operações de
+     *    escrita; para leitura o servidor aceita sem ele, mas enviá-lo vale quando
+     *    presente e fresco.
+     */
+    authHeaders(): Record<string, string> {
+      const headers: Record<string, string> = {
+        Cookie: this.session,
+        "User-Agent": BROWSER_UA,
+        Origin: this.base,
+        Referer: this.base + "/",
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+        Accept: "application/json, text/plain, */*",
+      };
+      if (this.firebaseToken) headers["meta-firebase_workflow"] = this.firebaseToken;
+      return headers;
+    }
 
   /** O mapa tem a operação pedida? */
   has(op: string): boolean {
@@ -619,47 +648,59 @@ export class BubbleEditorSession {
    * Monta (sem enviar) a requisição de escrita — o que o dry-run mostra.
    * Serve para o plano expor método, URL e corpo antes de qualquer efeito.
    */
-  previewWrite(changes: EditorChange[]): { method: string; endpoint: string; body: unknown } {
+  previewWrite(changes: EditorChange[], idCounter?: number): { method: string; endpoint: string; body: unknown } {
     const op = this.writeOpName();
     if (!op) throw new Error("Nenhuma operação de escrita de design aprovada (BUBBLE_EDITOR_OPS).");
     const spec = this.ops[op]!;
     return {
       method: spec.method,
       endpoint: this.resolveUrl(spec),
-      body: this.previewBody(changes),
+      body: this.previewBody(changes, idCounter),
     };
   }
 
-  /** Corpo do protocolo de escrita. */
-  private writeBody(changes: EditorChange[]): Record<string, unknown> {
+  /** Corpo do protocolo de escrita.
+   *
+   * O editor espalha o `metadata` DENTRO do change (não aninhado) e, quando o
+   * contador de ids avançou desde o último envio, acrescenta a entrada
+   * `{type: "id_counter", value}` — é assim que ids de nós novos ficam
+   * consistentes entre sessões do editor. A bridge reproduz os dois detalhes.
+   */
+  private writeBody(changes: EditorChange[], idCounter?: number): Record<string, unknown> {
     return {
       v: 1,
       appname: this.appId,
       app_version: this.appVersion,
-      changes: changes.map((c) => ({
-        body: c.value === null ? null : shrinkObject(c.value),
-        path_array: shrinkPath(c.path).split(".").filter(Boolean),
-        metadata: c.metadata ?? {},
-        session_id: this.sessionId(),
-      })),
+      changes: [
+        ...changes.map((c) => ({
+          body: c.value === null ? null : shrinkObject(c.value),
+          path_array: shrinkPath(c.path).split(".").filter(Boolean),
+          ...(c.metadata ?? {}),
+          session_id: this.sessionId(),
+        })),
+        ...(idCounter !== undefined ? [{ type: "id_counter", value: idCounter }] : []),
+      ],
     };
   }
 
   /** Corpo da prévia: igual ao envio, mas com o que veio do design mascarado. */
-  private previewBody(changes: EditorChange[]): Record<string, unknown> {
+  private previewBody(changes: EditorChange[], idCounter?: number): Record<string, unknown> {
     return {
       v: 1,
       appname: this.appId,
       app_version: this.appVersion,
-      changes: changes.map((c) => {
-        const shown = c.previewValue !== undefined ? c.previewValue : c.value;
-        return {
-          body: shown === null ? null : shrinkObject(shown),
-          path_array: shrinkPath(c.path).split(".").filter(Boolean),
-          metadata: c.metadata ?? {},
-          session_id: this.sessionId(),
-        };
-      }),
+      changes: [
+        ...changes.map((c) => {
+          const shown = c.previewValue !== undefined ? c.previewValue : c.value;
+          return {
+            body: shown === null ? null : shrinkObject(shown),
+            path_array: shrinkPath(c.path).split(".").filter(Boolean),
+            ...(c.metadata ?? {}),
+            session_id: this.sessionId(),
+          };
+        }),
+        ...(idCounter !== undefined ? [{ type: "id_counter", value: idCounter }] : []),
+      ],
     };
   }
 
@@ -669,11 +710,19 @@ export class BubbleEditorSession {
    * O caminho vai encolhido e o valor também: o servidor guarda o corpo
    * exatamente como ele chega, então `{"name": "x"}` viraria um campo
    * diferente do que o editor entende (`{"%nm": "x"}`).
+   *
+   * `idCounter` (opcional): quando a bridge aloca ids de nós novos, avança o
+   * contador e o comunica na mesma escrita — a entrada `{type:"id_counter"}`
+   * que o editor manda a cada lote. Sem isso, o editor humano poderia gerar
+   * ids que colidam com os recém-criados.
    */
-  async writeDesign(changes: EditorChange[]): Promise<{ lastChange?: string; lastChangeDate?: string; idCounter?: string }> {
+  async writeDesign(
+    changes: EditorChange[],
+    opts: { idCounter?: number } = {},
+  ): Promise<{ lastChange?: string; lastChangeDate?: string; idCounter?: string }> {
     const op = this.writeOpName();
     if (!op) throw new Error("Nenhuma operação de escrita de design aprovada (BUBBLE_EDITOR_OPS).");
-    const res = (await this.run(op, this.writeBody(changes))) as {
+    const res = (await this.run(op, this.writeBody(changes, opts.idCounter))) as {
       last_change?: string;
       last_change_date?: string;
       id_counter?: string;
@@ -685,6 +734,48 @@ export class BubbleEditorSession {
   async deleteNode(path: string): Promise<{ lastChange?: string; lastChangeDate?: string }> {
     const res = await this.writeDesign([{ path, value: null }]);
     return { lastChange: res.lastChange, lastChangeDate: res.lastChangeDate };
+  }
+
+  private uids?: UidAllocator;
+
+  /**
+   * Aloca `n` ids de nós novos pelo mesmo protocolo do editor
+   * (`check_count` → lote de 6, usa +4..+6 → `set_count`).
+   *
+   * O `browser_id` é próprio da bridge, então o servidor dá um `editor_id`
+   * distinto — os ids carregam sufixo que não colide com o editor humano.
+   * Chame ANTES de montar os changes: o valor do contador precisa entrar na
+   * mesma escrita (`writeDesign(changes, { idCounter })`).
+   */
+  async allocateIds(n: number): Promise<string[]> {
+    if (!this.has("check_uids") || !this.has("set_uids")) {
+      throw new Error(
+        "Alocação de ids exige as operações check_uids e set_uids no mapa aprovado (BUBBLE_EDITOR_OPS). " +
+          `Disponíveis: ${this.opNames().join(", ") || "nenhuma"}.`,
+      );
+    }
+    this.uids ??= new UidAllocator(
+      async (browserId) => {
+        const res = (await this.run("check_uids", { appname: this.appId, browser_id: browserId })) as {
+          id_counter?: number | string;
+          editor_id?: number | string;
+        };
+        if (res.id_counter === undefined || res.editor_id === undefined) {
+          throw new Error(`check_count devolveu resposta inesperada: ${JSON.stringify(res)}`);
+        }
+        return { idCounter: Number(res.id_counter), editorId: String(res.editor_id) } satisfies EditorCount;
+      },
+      async (count) => {
+        const res = (await this.run("set_uids", { appname: this.appId, count })) as { id_counter?: number | string };
+        return res.id_counter === undefined ? undefined : Number(res.id_counter);
+      },
+    );
+    return this.uids.take(n);
+  }
+
+  /** Contador reservado após `allocateIds` — é o valor da entrada `id_counter` da escrita. */
+  reservedUidCount(): number | undefined {
+    return this.uids?.reservedCount();
   }
 
   /** Identificador de sessão da transação — o editor usa um id local por aba. */

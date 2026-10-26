@@ -29,6 +29,17 @@ import {
   PAGE_DEFAULT_TYPE,
   resolvePageDeploy,
 } from "../core/pages.js";
+import {
+  buildApiWorkflowNodes,
+  buildElementNode,
+  buildPageNode,
+  buildPageWorkflowNode,
+  type ApiWorkflowSpec,
+  type ElementSpec,
+  type PageSpec,
+  type PageWorkflowSpec,
+  type WorkflowParamSpec,
+} from "../core/design-write.js";
 
 export const SERVER_NAME = "bubble-bridge";
 export const SERVER_VERSION = "0.4.0";
@@ -330,6 +341,106 @@ export function createBubbleMcpServer(deps: ServerDeps): { server: McpServer; to
           "Para só editar o design sem publicar, use uma operação que não seja de publish.",
       );
     }
+  }
+
+  /**
+   * Ids alocados no dry-run de uma escrita de design, reaproveitados na
+   * execução do mesmo plan_id.
+   *
+   * O plan_id é determinístico a partir dos argumentos, então o exec acha a
+   * alocação do dry-run sem carregar estado entre chamadas — e os ids que o
+   * operador revisou são exatamente os que são escritos.
+   */
+  const planAllocations = new Map<string, { ids: string[]; idCounter?: number; at: number }>();
+
+  interface DesignWriteFlow {
+    /** Quantos ids de nó a escrita consome (nós + actions + filhos). */
+    idsNeeded: number;
+    build: (
+      ids: string[],
+      session: BubbleEditorSession,
+    ) =>
+      | { changes: EditorChange[]; paths: string[]; summary: string }
+      | Promise<{ changes: EditorChange[]; paths: string[]; summary: string }>;
+  }
+
+  /**
+   * Fluxo comum das escritas de design de alto nível (páginas, elementos,
+   * workflows): aloca ids pelo protocolo do editor no dry-run, monta os
+   * changes no formato do editor (com índices e entrada id_counter), mostra o
+   * plano e, na execução, escreve e relê cada nó para confirmar o efeito.
+   */
+  function editorDesignWrite(
+    tool: string,
+    target: string,
+    args: Record<string, unknown>,
+    control: { dry_run: boolean; plan_id?: string },
+    flow: DesignWriteFlow,
+  ): Promise<CallToolResult> {
+    return write(
+      tool,
+      target,
+      args,
+      control,
+      async () => {
+        const pid = planId(tool, client, args, identity?.name ?? "local");
+        const session = editorSession();
+        const ids = await session.allocateIds(flow.idsNeeded);
+        const idCounter = session.reservedUidCount();
+        // Purga alocações expiradas (mesmo TTL dos planos: 15 min) antes de gravar.
+        const agora = Date.now();
+        for (const [k, v] of planAllocations) if (agora - v.at > 15 * 60_000) planAllocations.delete(k);
+        planAllocations.set(pid, { ids, idCounter, at: agora });
+        const built = await flow.build(ids, session);
+        const plan = session.previewWrite(built.changes, idCounter);
+        return {
+          method: plan.method,
+          endpoint: plan.endpoint,
+          summary: built.summary,
+          payload: plan.body,
+        };
+      },
+      async () => {
+        const pid = planId(tool, client, args, identity?.name ?? "local");
+        const alloc = planAllocations.get(pid);
+        if (!alloc) {
+          throw new Error(
+            "Sem a alocação de ids deste plano (expirada ou emitida em outro processo). Rode o dry-run de novo antes de executar.",
+          );
+        }
+        planAllocations.delete(pid);
+        const session = editorSession();
+        const built = await flow.build(alloc.ids, session);
+        const escrita = await session.writeDesign(built.changes, { idCounter: alloc.idCounter });
+        // Verificação: relê cada nó criado/alterado e compara com o que foi enviado.
+        const verificados: Array<{ path: string; ok: boolean }> = [];
+        for (const change of built.changes) {
+          if (!built.paths.includes(change.path)) continue; // índices não são relidos
+          const depois = await currentValue(session, change.path).catch(() => undefined);
+          const esperado = redactDesignSecrets(change.value ?? null);
+          verificados.push({ path: change.path, ok: canonicalJson(depois ?? null) === canonicalJson(esperado ?? null) });
+        }
+        const ok = verificados.every((v) => v.ok);
+        return {
+          data: {
+            aplicado: true,
+            verificado: ok,
+            ids: alloc.ids,
+            id_counter: alloc.idCounter,
+            resposta: escrita,
+            nos: verificados,
+            ...(ok ? {} : { nota: "a releitura de algum nó não bateu — confira no editor antes de reenviar." }),
+          },
+          items: built.paths.length,
+        };
+      },
+      () => assertEditorWriteAllowed("write_design"),
+    );
+  }
+
+  /** Quantos ids uma árvore de elementos consome (o nó + cada filho). */
+  function countElementIds(specs: ElementSpec[]): number {
+    return specs.reduce((n, e) => n + 1 + countElementIds(e.children ?? []), 0);
   }
 
   const specs: ToolSpec[] = [
@@ -1297,6 +1408,9 @@ export function createBubbleMcpServer(deps: ServerDeps): { server: McpServer; to
             annotations: { ...writeHints, destructiveHint: true },
           },
           async ({ path, value, mode, op, verify, dry_run, plan_id }) => {
+            // Clientes MCP serializam `null` de um campo sem tipo como a string "null";
+            // sem isso o "apagar nó" grava o texto "null" no design em vez de remover.
+            if (value === "null") value = null;
             const session = editorSession();
             const publish = session.isPublishOp(op);
             if (!publish && !path) {
@@ -1438,6 +1552,319 @@ export function createBubbleMcpServer(deps: ServerDeps): { server: McpServer; to
           },
         ),
     },
+    {
+      name: "bubble_page_create",
+      minMode: "admin",
+      register: (s) =>
+        s.registerTool(
+          "bubble_page_create",
+          {
+            title: "Criar página no design",
+            description:
+              "Cria uma página no design do app pelo editor (mesmo protocolo do editor: aloca ids por check_count/set_count, " +
+              "grava o nó em pages.<id>, os índices _index.id_to_path/page_name_to_id/page_name_to_path e a entrada id_counter). " +
+              "Aceita elementos de raiz na criação (Text, Group, Button, Input, HTML, Image…). Começa em dry-run com plan_id; " +
+              "executar exige o mesmo plan_id. Depois relê o nó e só declara o efeito se a releitura confirmar. Só no modo admin.",
+            inputSchema: {
+              name: z.string().min(1).describe('Nome da página (ex.: "dashboard"). O índice usa a forma sanitizada.'),
+              title: z.string().optional().describe("Título da aba (properties.title). Padrão: o próprio nome."),
+              width: z.number().int().positive().optional().describe("Largura da página (padrão 1080)."),
+              height: z.number().int().positive().optional().describe("Altura da página (padrão 767)."),
+              elements: z
+                .array(
+                  z.object({
+                    type: z.string().min(1).describe('Tipo do elemento: "Text", "Group", "Button", "Input", "HTML", "Image"…'),
+                    name: z.string().optional(),
+                    top: z.number().optional(),
+                    left: z.number().optional(),
+                    width: z.number().optional(),
+                    height: z.number().optional(),
+                    content: z.string().optional().describe("Conteúdo estático: texto (Text/Button), html (HTML), src (Image)"),
+                    properties: z.record(z.string(), z.unknown()).optional().describe("Propriedades cruas extras (merge por cima)"),
+                    children: z
+                      .array(z.record(z.string(), z.unknown()))
+                      .optional()
+                      .describe("Elementos filhos (apenas containers: Group, Popup…)"),
+                  }),
+                )
+                .optional()
+                .describe("Elementos de raiz já na criação"),
+              ...control,
+            },
+            annotations: { ...writeHints, destructiveHint: false },
+          },
+          async ({ name, title, width, height, elements, dry_run, plan_id }) => {
+            const spec: PageSpec = { name, ...(title ? { title } : {}), ...(width ? { width } : {}), ...(height ? { height } : {}), ...(elements ? { elements: elements as ElementSpec[] } : {}) };
+            return editorDesignWrite("bubble_page_create", `page:${name}`, { name, title, width, height, elements }, { dry_run, plan_id }, {
+              idsNeeded: countElementIds(spec.elements ?? []) + 1,
+              build: (ids) => {
+                const built = buildPageNode(spec, ids);
+                return {
+                  changes: [{ path: built.path, value: built.node }, ...built.indexChanges],
+                  paths: [built.path],
+                  summary: `Criar a página "${spec.name}" (nó ${built.path}) com ${Object.keys(built.node.elements as Record<string, unknown>).length} elemento(s) de raiz + índices`,
+                };
+              },
+            });
+          },
+        ),
+    },
+    {
+      name: "bubble_page_element_add",
+      minMode: "admin",
+      register: (s) =>
+        s.registerTool(
+          "bubble_page_element_add",
+          {
+            title: "Adicionar elemento a página",
+            description:
+              "Adiciona elemento(s) a uma página existente do design (merge em pages.<id>.elements.<novoId>), com id alocado " +
+              "pelo protocolo do editor e entrada id_counter. Elementos de container aceitam children. Começa em dry-run com " +
+              "plan_id; executar exige o mesmo plan_id. Só no modo admin.",
+            inputSchema: {
+              page_id: z.string().min(1).describe('Id da página no design (o nó pages.<id>, ex.: "bTGbC")'),
+              elements: z
+                .array(
+                  z.object({
+                    type: z.string().min(1),
+                    name: z.string().optional(),
+                    top: z.number().optional(),
+                    left: z.number().optional(),
+                    width: z.number().optional(),
+                    height: z.number().optional(),
+                    content: z.string().optional(),
+                    properties: z.record(z.string(), z.unknown()).optional(),
+                    children: z.array(z.record(z.string(), z.unknown())).optional(),
+                  }),
+                )
+                .min(1)
+                .describe("Elementos a acrescentar na raiz da página"),
+              ...control,
+            },
+            annotations: { ...writeHints, destructiveHint: false },
+          },
+          async ({ page_id, elements, dry_run, plan_id }) => {
+            const specs = elements as ElementSpec[];
+            return editorDesignWrite("bubble_page_element_add", `page:${page_id}`, { page_id, elements }, { dry_run, plan_id }, {
+              idsNeeded: countElementIds(specs),
+              build: (ids) => {
+                const changes: EditorChange[] = [];
+                let used = 0;
+                for (const el of specs) {
+                  const built = buildElementNode(el, ids.slice(used));
+                  changes.push({ path: `pages.${page_id}.elements.${ids[used]!}`, value: built.node });
+                  changes.push({ path: `_index.id_to_path.${ids[used]!}`, value: `pages.${page_id}.elements.${ids[used]!}` });
+                  used += built.idsUsed;
+                }
+                return {
+                  changes,
+                  paths: changes.filter((c) => c.path.startsWith("pages.")).map((c) => c.path),
+                  summary: `Adicionar ${specs.length} elemento(s) à página ${page_id}`,
+                };
+              },
+            });
+          },
+        ),
+    },
+    {
+      name: "bubble_workflow_api_create",
+      minMode: "admin",
+      register: (s) =>
+        s.registerTool(
+          "bubble_workflow_api_create",
+          {
+            title: "Criar backend workflow",
+            description:
+              "Cria um backend workflow (API workflow) no design, no formato do editor: nó APIEvent em api.<id> (wf_name, " +
+              "expose, auth_unecessary, parâmetros) + CustomEvent emparelhado com o corpo (actions) + action TriggerCustomEvent " +
+              "que liga os dois + índices + entrada id_counter. Actions aceitas com properties cruas (use bubble_editor_read em " +
+              "um workflow parecido como referência de formato). Começa em dry-run com plan_id; executar exige o mesmo plan_id. " +
+              "Só no modo admin.",
+            inputSchema: {
+              name: z
+                .string()
+                .min(1)
+                .describe('Nome técnico do endpoint (wf_name) — é o que vai na URL /wf/<name> (ex.: "importar_notas")'),
+              display_name: z.string().optional().describe("Nome de exibição (event_name do CustomEvent). Padrão: o nome técnico."),
+              expose: z.boolean().default(false).describe('"Expose as API workflow" — chamável pela Data API'),
+              auth_unecessary: z
+                .boolean()
+                .default(false)
+                .describe('"Run without authentication" — vira auth_unecessary no /meta; CUIDADO: workflow público'),
+              ignore_privacy_rules: z.boolean().default(false).describe("Executa ignorando privacy rules"),
+              params: z
+                .array(
+                  z.object({
+                    name: z.string().min(1),
+                    type: z.string().min(1).describe('text, number, date, boolean, custom.<tipo>…'),
+                    optional: z.boolean().optional(),
+                    in_url: z.boolean().optional(),
+                    is_list: z.boolean().optional(),
+                  }),
+                )
+                .optional()
+                .describe("Parâmetros do workflow"),
+              actions: z
+                .array(
+                  z.object({
+                    type: z.string().min(1).describe('Tipo da action: "NewThing", "ChangeThing", "ScheduleAPIEvent"…'),
+                    properties: z.record(z.string(), z.unknown()).optional().describe("Propriedades cruas da action"),
+                  }),
+                )
+                .optional()
+                .describe("Actions do corpo (vão no CustomEvent emparelhado)"),
+              ...control,
+            },
+            annotations: { ...writeHints, destructiveHint: false },
+          },
+          async ({ name, display_name, expose, auth_unecessary, ignore_privacy_rules, params, actions, dry_run, plan_id }) => {
+            const spec: ApiWorkflowSpec = {
+              name,
+              ...(display_name ? { displayName: display_name } : {}),
+              expose,
+              authUnecessary: auth_unecessary,
+              ignorePrivacyRules: ignore_privacy_rules,
+              ...(params ? { params: params as WorkflowParamSpec[] } : {}),
+              ...(actions ? { actions: actions as ApiWorkflowSpec["actions"] } : {}),
+            };
+            return editorDesignWrite(
+              "bubble_workflow_api_create",
+              `wf:${name}`,
+              { name, display_name, expose, auth_unecessary, ignore_privacy_rules, params, actions },
+              { dry_run, plan_id },
+              {
+                idsNeeded: 3 + (spec.actions?.length ?? 0),
+                build: (ids) => {
+                  const built = buildApiWorkflowNodes(spec, ids);
+                  const changes = built.flatMap((n) => [{ path: n.path, value: n.node }, ...n.indexChanges]);
+                  return {
+                    changes,
+                    paths: built.map((n) => n.path),
+                    summary: `Criar o backend workflow "${spec.name}" (APIEvent ${built[0]!.path} + CustomEvent ${built[1]!.path})` +
+                      ` com ${(spec.params?.length ?? 0)} parâmetro(s) e ${(spec.actions?.length ?? 0)} action(s)` +
+                      (spec.authUnecessary ? " — ATENÇÃO: workflow público (sem autenticação)" : ""),
+                  };
+                },
+              },
+            );
+          },
+        ),
+    },
+    {
+      name: "bubble_workflow_api_edit",
+      minMode: "admin",
+      register: (s) =>
+        s.registerTool(
+          "bubble_workflow_api_edit",
+          {
+            title: "Editar backend workflow",
+            description:
+              "Edita um backend workflow existente no design: renomear (wf_name), expor/desexpor, auth_unecessary, ignorar " +
+              "privacy rules, acrescentar parâmetro ou acrescentar action (a action entra no CustomEvent emparelhado, no " +
+              "próximo índice livre). O workflow pode ser apontado por id (api.<id>) ou pelo wf_name (a bridge localiza). " +
+              "Merge nas properties existentes. Começa em dry-run com plan_id; executar exige o mesmo plan_id. Só no modo admin.",
+            inputSchema: {
+              id: z.string().optional().describe('Id do nó APIEvent (o "api.<id>" do design)'),
+              name: z.string().optional().describe("Alternativa ao id: o wf_name do workflow (a bridge localiza o nó)"),
+              set: z
+                .object({
+                  wf_name: z.string().optional(),
+                  expose: z.boolean().optional(),
+                  auth_unecessary: z.boolean().optional(),
+                  ignore_privacy_rules: z.boolean().optional(),
+                })
+                .optional()
+                .describe("Propriedades a alterar (merge no properties do APIEvent)"),
+              add_param: z
+                .object({
+                  name: z.string().min(1),
+                  type: z.string().min(1),
+                  optional: z.boolean().optional(),
+                  in_url: z.boolean().optional(),
+                  is_list: z.boolean().optional(),
+                })
+                .optional()
+                .describe("Acrescenta um parâmetro (APIEvent + CustomEvent)"),
+              add_action: z
+                .object({
+                  type: z.string().min(1),
+                  properties: z.record(z.string(), z.unknown()).optional(),
+                })
+                .optional()
+                .describe("Acrescenta uma action no corpo (CustomEvent emparelhado)"),
+              ...control,
+            },
+            annotations: { ...writeHints, destructiveHint: false },
+          },
+          async ({ id, name, set, add_param, add_action, dry_run, plan_id }) => {
+            if (!id && !name) throw new Error("Informe id (api.<id>) ou name (wf_name) do workflow.");
+            const target = id ?? `name:${name}`;
+            return editorDesignWrite(
+              "bubble_workflow_api_edit",
+              `wf:${target}`,
+              { id, name, set, add_param, add_action },
+              { dry_run, plan_id },
+              {
+                idsNeeded: add_action ? 1 : 0,
+                build: (ids, session) => buildApiWorkflowEdit({ id, name, set, add_param, add_action }, ids, session),
+              },
+            );
+          },
+        ),
+    },
+    {
+      name: "bubble_workflow_page_create",
+      minMode: "admin",
+      register: (s) =>
+        s.registerTool(
+          "bubble_workflow_page_create",
+          {
+            title: "Criar workflow de página",
+            description:
+              "Cria um workflow de página no design (pages.<pageId>.workflows.<novoId>): evento (ButtonClicked, PageLoaded, " +
+              "InputChanged…) com element_id quando for evento de elemento, e actions com properties cruas. Ids alocados pelo " +
+              "protocolo do editor + entrada id_counter. Começa em dry-run com plan_id; executar exige o mesmo plan_id. Só no modo admin.",
+            inputSchema: {
+              page_id: z.string().min(1).describe('Id da página (o nó pages.<id>)'),
+              event: z
+                .string()
+                .min(1)
+                .describe('Tipo do evento: "ButtonClicked", "PageLoaded", "InputChanged", "Clicked"…'),
+              element_id: z.string().optional().describe("Id do elemento alvo (obrigatório para eventos de elemento)"),
+              actions: z
+                .array(
+                  z.object({
+                    type: z.string().min(1),
+                    properties: z.record(z.string(), z.unknown()).optional(),
+                  }),
+                )
+                .optional(),
+              ...control,
+            },
+            annotations: { ...writeHints, destructiveHint: false },
+          },
+          async ({ page_id, event, element_id, actions, dry_run, plan_id }) => {
+            const spec: PageWorkflowSpec = { pageId: page_id, event, ...(element_id ? { elementId: element_id } : {}), ...(actions ? { actions: actions as ApiWorkflowSpec["actions"] } : {}) };
+            return editorDesignWrite(
+              "bubble_workflow_page_create",
+              `page-wf:${page_id}`,
+              { page_id, event, element_id, actions },
+              { dry_run, plan_id },
+              {
+                idsNeeded: 1 + (spec.actions?.length ?? 0),
+                build: (ids) => {
+                  const built = buildPageWorkflowNode(spec, ids);
+                  return {
+                    changes: [{ path: built.path, value: built.node }],
+                    paths: [built.path],
+                    summary: `Criar workflow de página (${spec.event}${spec.elementId ? ` em ${spec.elementId}` : ""}) em ${built.path} com ${(spec.actions?.length ?? 0)} action(s)`,
+                  };
+                },
+              },
+            );
+          },
+        ),
+    },
   );
 
   const registered: string[] = [];
@@ -1499,4 +1926,154 @@ async function typesToProbe(client: BubbleClient, scope: "sensitive" | "all", ma
   const names = schema.types.map((t) => t.name);
   const filtered = scope === "sensitive" ? names.filter((n) => SENSITIVE_TYPE_RE.test(n)) : names;
   return filtered.slice(0, maxTypes);
+}
+
+/** Monta as alterações de `bubble_workflow_api_edit` (precisa do design atual). */
+async function buildApiWorkflowEdit(
+  input: {
+    id?: string;
+    name?: string;
+    set?: { wf_name?: string; expose?: boolean; auth_unecessary?: boolean; ignore_privacy_rules?: boolean };
+    add_param?: { name: string; type: string; optional?: boolean; in_url?: boolean; is_list?: boolean };
+    add_action?: { type: string; properties?: Record<string, unknown> };
+  },
+  ids: string[],
+  session: BubbleEditorSession,
+): Promise<{ changes: EditorChange[]; paths: string[]; summary: string }> {
+  if (!input.id && !input.name) throw new Error("Informe id (api.<id>) ou name (wf_name) do workflow.");
+  const apiId = input.id ?? (await findApiWorkflowId(session, input.name!));
+  const apiPath = `api.${apiId}`;
+  const apiNode = (await currentValue(session, apiPath, true)) as Record<string, unknown> | null;
+  if (!apiNode || typeof apiNode !== "object") {
+    throw new Error(`Workflow não encontrado em ${apiPath} — confira o id ou use bubble_editor_export para achar o id.`);
+  }
+  if ((apiNode as { type?: string }).type !== "APIEvent") {
+    throw new Error(`O nó ${apiPath} não é um APIEvent (type=${String((apiNode as { type?: string }).type)}).`);
+  }
+  const props = (apiNode.properties ?? {}) as Record<string, unknown>;
+  const changes: EditorChange[] = [];
+  const paths: string[] = [];
+  const partes: string[] = [];
+
+  if (input.set && Object.keys(input.set).length > 0) {
+    const merged = { ...props, ...input.set };
+    changes.push({ path: `${apiPath}.properties`, value: merged, previewValue: { ...props, ...input.set } });
+    paths.push(`${apiPath}.properties`);
+    partes.push(`alterar ${Object.keys(input.set).join(", ")}`);
+  }
+
+  // O corpo do workflow mora no CustomEvent emparelhado (action TriggerCustomEvent).
+  const actions = (apiNode.actions ?? {}) as Record<string, Record<string, unknown>>;
+  const trigger = actions["0"];
+  const customEventId =
+    trigger && trigger.type === "TriggerCustomEvent" ? (trigger.custom_event as string | undefined) : undefined;
+
+  if (input.add_param) {
+    const p = input.add_param;
+    const parameters = { ...((props.parameters ?? {}) as Record<string, unknown>) };
+    const nextApiIndex = String(Object.keys(parameters).length);
+    parameters[nextApiIndex] = {
+      key: p.name,
+      value: p.type,
+      in_url: p.in_url ? { type: "Yes" } : { type: "Empty" },
+      is_list: p.is_list ? { type: "Yes" } : { type: "Empty" },
+      optional: p.optional ? { type: "Yes" } : { type: "Empty" },
+    };
+    changes.push({ path: `${apiPath}.properties.parameters`, value: parameters });
+    paths.push(`${apiPath}.properties.parameters`);
+    partes.push(`parâmetro "${p.name}" (${p.type}) no APIEvent`);
+
+    if (customEventId) {
+      const cePath = `api.${customEventId}`;
+      const ceNode = (await currentValue(session, cePath, true)) as Record<string, unknown> | null;
+      if (ceNode && typeof ceNode === "object") {
+        const ceProps = (ceNode.properties ?? {}) as Record<string, unknown>;
+        const ceParameters = { ...((ceProps.parameters ?? {}) as Record<string, unknown>) };
+        ceParameters[String(Object.keys(ceParameters).length)] = {
+          is_list: p.is_list ?? false,
+          btype_id: p.type,
+          optional: p.optional ?? false,
+          param_id: p.name,
+          param_name: p.name,
+        };
+        changes.push({ path: `${cePath}.properties.parameters`, value: ceParameters });
+        paths.push(`${cePath}.properties.parameters`);
+        // E a action TriggerCustomEvent ganha o argumento correspondente.
+        const triggerProps = (trigger!.properties ?? {}) as Record<string, unknown>;
+        const argsMap = { ...((triggerProps.arguments ?? {}) as Record<string, unknown>) };
+        argsMap[String(Object.keys(argsMap).length)] = {
+          param_id: p.name,
+          arg_value: {
+            properties: { name: p.name, btype_id: p.type, event_id: apiId, param_id: p.name },
+            type: "APIEventParameter",
+            is_slidable: false,
+          },
+        };
+        changes.push({
+          path: `${apiPath}.actions.0.properties.arguments`,
+          value: argsMap,
+        });
+        paths.push(`${apiPath}.actions.0.properties.arguments`);
+        partes.push(`parâmetro espelhado no CustomEvent ${customEventId}`);
+      }
+    }
+  }
+
+  if (input.add_action) {
+    const a = input.add_action;
+    if (!ids[0]) throw new Error("sem id disponível para a action");
+    if (customEventId) {
+      const cePath = `api.${customEventId}`;
+      const ceNode = (await currentValue(session, cePath, true)) as Record<string, unknown> | null;
+      const ceActions = (ceNode?.actions ?? {}) as Record<string, unknown>;
+      const next = String(Object.keys(ceActions).length);
+      changes.push({
+        path: `${cePath}.actions.${next}`,
+        value: { properties: a.properties ?? {}, type: a.type, id: ids[0] },
+      });
+      paths.push(`${cePath}.actions.${next}`);
+      partes.push(`action ${a.type} no CustomEvent ${customEventId} (índice ${next})`);
+    } else {
+      const next = String(Object.keys(actions).length);
+      changes.push({
+        path: `${apiPath}.actions.${next}`,
+        value: { properties: a.properties ?? {}, type: a.type, id: ids[0] },
+      });
+      paths.push(`${apiPath}.actions.${next}`);
+      partes.push(`action ${a.type} direto no APIEvent (índice ${next})`);
+    }
+  }
+
+  if (changes.length === 0) {
+    throw new Error("Nada a alterar: informe set, add_param ou add_action.");
+  }
+  return {
+    changes,
+    paths,
+    summary: `Editar o backend workflow ${apiPath}${input.name ? ` (${input.name})` : ""}: ${partes.join("; ")}`,
+  };
+}
+
+/**
+ * Localiza o id do nó APIEvent de um backend workflow pelo `wf_name`.
+ *
+ * Lê a lista de filhos de `api` (no_chunking=false devolve só as chaves) e
+ * depois os `wf_name` de cada filho numa leitura em lote — sem baixar o nó
+ * `api` inteiro (centenas de workflows, vários MB).
+ */
+async function findApiWorkflowId(session: BubbleEditorSession, name: string): Promise<string> {
+  const root = await session.readNode("api", { noChunking: false });
+  const keys = root.chunkKeys ?? [];
+  if (!keys.length) throw new Error("O nó api do design está vazio ou não pôde ser listado.");
+  // Em fatias de 300 caminhos para não estourar a resposta do editor.
+  for (let i = 0; i < keys.length; i += 300) {
+    const slice = keys.slice(i, i + 300);
+    const res = await session.readDesign(slice.map((k) => `api.${k}.properties.wf_name`), { maxChars: 500 });
+    for (const node of res.nodes) {
+      if (node.data === name) {
+        return node.path.split(".")[1]!;
+      }
+    }
+  }
+  throw new Error(`Nenhum APIEvent com wf_name="${name}" entre ${keys.length} nós de api. Use o id direto (api.<id>).`);
 }

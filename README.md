@@ -80,6 +80,11 @@ No editor do Bubble (Settings > API): habilite a Data API para os tipos desejado
 | `bubble_editor_read` | read-only | Documento de design cru, via uma operação aprovada em `BUBBLE_EDITOR_OPS` |
 | `bubble_editor_export` | read-only | Exporta o design inteiro (`.bubble`) para `BUBBLE_EXPORT_DIR/design/` — devolve caminho, bytes e sha256 |
 | `bubble_editor_write` | admin | Escreve design via operação aprovada; `dry_run` + `plan_id`; `verify=design\|schema\|none` |
+| `bubble_page_create` | admin | Cria página no design (`pages.<id>` + índices) com elementos de raiz opcionais; ids alocados pelo protocolo do editor |
+| `bubble_page_element_add` | admin | Adiciona elemento(s) a uma página existente (`pages.<id>.elements.<novoId>`) |
+| `bubble_workflow_api_create` | admin | Cria backend workflow: APIEvent + CustomEvent emparelhado + TriggerCustomEvent + índices |
+| `bubble_workflow_api_edit` | admin | Edita backend workflow existente (rename, expose, auth, parâmetro, action) por id ou `wf_name` |
+| `bubble_workflow_page_create` | admin | Cria workflow de página (`pages.<id>.workflows.<novoId>`) com evento e actions |
 
 Respostas valem `structuredContent` + texto compacto; **teto de 16 KB por resposta** (arrays grandes são cortados e marcados `_truncated`) e **fila de 6 chamadas em voo** para não rajada na Data API. As tools `bubble_data_query`, `bubble_data_get` e `bubble_schema_discover` da v0.2 foram substituídas por `bubble_query` e `bubble_schema`.
 
