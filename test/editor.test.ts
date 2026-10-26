@@ -492,3 +492,11 @@ describe("escrita de design: metadata espalhada e id_counter", () => {
     await expect(s.allocateIds(1)).rejects.toThrow(/check_uids e set_uids/);
   });
 });
+
+describe("redactDesignSecrets", () => {
+  it("não quebra quando o par key/value tem value que não é string", () => {
+    const node = { key: "config", value: { nested: 1 } };
+    expect(redactDesignSecrets(node)).toEqual(node);
+    expect(redactDesignSecrets({ key: "config" })).toEqual({ key: "config" });
+  });
+});

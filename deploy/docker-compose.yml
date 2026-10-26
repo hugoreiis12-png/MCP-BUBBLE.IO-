@@ -4,7 +4,7 @@
 # Variáveis (Portainer → Environment variables): ver deploy/stack.env.example.
 services:
   bridge:
-    image: bubble-bridge:${BRIDGE_VERSION:-0.4.0}
+    image: bubble-bridge:${BRIDGE_VERSION:-0.5.0}
     build:
       context: ..
       dockerfile: Dockerfile
@@ -28,6 +28,10 @@ services:
       # Plano de design: sem BUBBLE_EDITOR_SESSION as tools de editor não são registradas.
       BUBBLE_EDITOR_SESSION: ${BUBBLE_EDITOR_SESSION:-}
       BUBBLE_EDITOR_FIREBASE_TOKEN: ${BUBBLE_EDITOR_FIREBASE_TOKEN:-}
+      # Renovação automática do JWT do Firebase; o estado renovado fica no volume.
+      BUBBLE_EDITOR_FIREBASE_REFRESH_TOKEN: ${BUBBLE_EDITOR_FIREBASE_REFRESH_TOKEN:-}
+      BUBBLE_EDITOR_FIREBASE_API_KEY: ${BUBBLE_EDITOR_FIREBASE_API_KEY:-}
+      BUBBLE_EDITOR_CREDENTIALS_FILE: /data/editor-credentials.json
       BUBBLE_EDITOR_APP_ID: ${BUBBLE_EDITOR_APP_ID:-}
       BUBBLE_EDITOR_BRANCH: ${BUBBLE_EDITOR_BRANCH:-version-test}
       BUBBLE_EDITOR_BASE: ${BUBBLE_EDITOR_BASE:-}

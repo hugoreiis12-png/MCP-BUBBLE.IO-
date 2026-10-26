@@ -79,6 +79,12 @@ const ConfigSchema = z.object({
    * mais comum de a escrita de design falhar.
    */
   editorFirebaseToken: z.string().min(1).optional(),
+  /** Refresh token do Firebase da conta: com a API key, renova o JWT sozinho antes de expirar. */
+  editorFirebaseRefreshToken: z.string().min(1).optional(),
+  /** API key web do Firebase do editor (`AIza…`, pública — vai na URL do securetoken). */
+  editorFirebaseApiKey: z.string().min(1).optional(),
+  /** Arquivo onde as credenciais renovadas persistem entre restarts (chmod 600). */
+  editorCredentialsFile: z.string().min(1).optional(),
   /**
    * Base HTTP do **editor** — o host que serve o editor e a API interna de
    * design (`/appeditor/*`). É diferente do host da API do app (`/api/1.1`).
@@ -145,6 +151,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
     workflowAllowlist: env.BUBBLE_WORKFLOW_ALLOWLIST || undefined,
     editorSession: env.BUBBLE_EDITOR_SESSION || undefined,
     editorFirebaseToken: env.BUBBLE_EDITOR_FIREBASE_TOKEN || undefined,
+    editorFirebaseRefreshToken: env.BUBBLE_EDITOR_FIREBASE_REFRESH_TOKEN || undefined,
+    editorFirebaseApiKey: env.BUBBLE_EDITOR_FIREBASE_API_KEY || undefined,
+    editorCredentialsFile: env.BUBBLE_EDITOR_CREDENTIALS_FILE || undefined,
     editorBase: env.BUBBLE_EDITOR_BASE || env.BUBBLE_EDITOR_API_BASE || undefined,
     editorApiBase: env.BUBBLE_EDITOR_API_BASE || undefined,
     editorAppId: env.BUBBLE_EDITOR_APP_ID || undefined,
@@ -183,6 +192,10 @@ export function redactedConfig(cfg: BridgeConfig): Record<string, unknown> {
       firebase: cfg.editorFirebaseToken
         ? `definido (${cfg.editorFirebaseToken.length} caracteres)`
         : "ausente — o editor exige o header meta-firebase_workflow; sem ele a escrita de design é recusada com 401",
+      renovacao:
+        cfg.editorFirebaseRefreshToken && cfg.editorFirebaseApiKey
+          ? `automática (estado em ${cfg.editorCredentialsFile ?? "memória"})`
+          : "manual — sem BUBBLE_EDITOR_FIREBASE_REFRESH_TOKEN + BUBBLE_EDITOR_FIREBASE_API_KEY o JWT expira em ~1 h",
       base: cfg.editorBase,
       app: cfg.editorAppId ?? "ausente",
       version: editorAppVersion(cfg),

@@ -49,7 +49,10 @@ No editor do Bubble (Settings > API): habilite a Data API para os tipos desejado
 | `BUBBLE_TIMEOUT_MS` | `30000` | Timeout de cada requisição HTTP |
 | `BUBBLE_SEARCH_CAP` | `50000` | Teto de itens por cursor num GET (acima disso o total pode vir truncado — o `count` sinaliza com `capped`) |
 | `BUBBLE_EDITOR_SESSION` | vazio | Cookie da sessão da conta Bubble (ex.: `meta_test_u2main=…`). Sem ele, as tools de editor não são registradas |
-| `BUBBLE_EDITOR_FIREBASE_TOKEN` | vazio | JWT do Firebase da conta (header `meta-firebase_workflow`). O editor exige o cookie **e** este header; sem ele a escrita devolve 401 |
+| `BUBBLE_EDITOR_FIREBASE_TOKEN` | vazio | JWT do Firebase da conta (header `meta-firebase_workflow`). O editor exige o cookie **e** este header; sem ele a escrita devolve 401. Opcional com a renovação automática |
+| `BUBBLE_EDITOR_FIREBASE_REFRESH_TOKEN` | vazio | Refresh token do Firebase da conta: com a API key, o JWT é renovado sozinho antes de expirar ([docs/credenciais-editor.md](docs/credenciais-editor.md)) |
+| `BUBBLE_EDITOR_FIREBASE_API_KEY` | vazio | API key web do Firebase do editor (`AIza…`) |
+| `BUBBLE_EDITOR_CREDENTIALS_FILE` | vazio | Arquivo (chmod 600) onde as credenciais renovadas persistem entre restarts |
 | `BUBBLE_EDITOR_APP_ID` | vazio | Id do app no editor Bubble |
 | `BUBBLE_EDITOR_BRANCH` | `version-test` | `version-test` (dev) ou `version-live` (publicado) |
 | `BUBBLE_EDITOR_BASE` | `https://scheduled.bubble.io` | Base HTTP do editor (o host de `/appeditor/*`, diferente do host da API do app) |

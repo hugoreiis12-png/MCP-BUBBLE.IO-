@@ -33,7 +33,8 @@ function buildAuthenticator(cfg: BridgeConfig, log: (msg: string) => void): Auth
 export async function startRemote(opts: RemoteOptions): Promise<HttpServerHandle> {
   const { config, client, log } = opts;
   const authenticate = buildAuthenticator(config, log);
-  const shared = createSharedState();
+  const shared = createSharedState(config, log);
+  const stopRenewal = shared.editorCredentials?.startAutoRenew();
   const audit = new AuditLog(config.auditLog);
   const handle = await serveHttp({
     host: opts.host,
@@ -48,6 +49,7 @@ export async function startRemote(opts: RemoteOptions): Promise<HttpServerHandle
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
     process.once(signal, () => {
       log(`${signal} recebido, encerrando`);
+      stopRenewal?.();
       void handle.close().then(() => process.exit(0));
     });
   }

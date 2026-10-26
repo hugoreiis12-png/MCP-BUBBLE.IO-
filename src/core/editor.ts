@@ -5,7 +5,8 @@
  
  */
 
-import { requestJson, type HttpOptions } from "./http.js";
+import { requestJson, type FetchLike, type HttpOptions } from "./http.js";
+import { EditorCredentials } from "./editor-credentials.js";
 import { BubbleApiError } from "./errors.js";
 import { UidAllocator, type EditorCount } from "./uid.js";
 
@@ -295,7 +296,8 @@ export function canonicalJson(value: unknown): string {
  * Valor opaco: string longa sem espaços, só letras, dígitos e símbolos de
  * base64/URL. É o formato de token, de id de planilha e de chave de API.
  */
-function looksOpaque(v: string): boolean {
+function looksOpaque(v: unknown): boolean {
+  if (typeof v !== "string") return false;
   if (v.length < 20 || v.length > 160) return false;
   if (/\s/.test(v)) return false;
   return /^[A-Za-z0-9_\-+/=.:]+$/.test(v) && /\d/.test(v);
@@ -323,7 +325,7 @@ export function redactDesignSecrets(value: unknown): unknown {
   const pairIsSecret =
     pairName !== undefined &&
     !NOT_SECRET_KEYS.has(pairName) &&
-    (SECRET_NAME_RE.test(pairName) || looksOpaque(src.value as string));
+    (SECRET_NAME_RE.test(pairName) || looksOpaque(src.value));
   for (const [k, v] of Object.entries(src)) {
     if (pairIsSecret && k === "value" && typeof v === "string") {
       out[k] = "[mascarado]";
@@ -398,6 +400,8 @@ export interface BubbleEditorSessionOptions {
    * mesmo com a sessão válida — por isso a credencial é configurável à parte.
    */
   firebaseToken?: string;
+  /** Credenciais compartilhadas e renováveis; quando presente, `session`/`firebaseToken` são ignorados. */
+  credentials?: EditorCredentials;
   /** App alvo — o *appname* (slug) que o editor usa, ex.: `comprover`. */
   appId: string;
   /** Versão do design: `test` (desenvolvimento) ou `live` (publicado). */
@@ -439,19 +443,18 @@ export class BubbleEditorSession {
   readonly base: string;
   readonly appId: string;
   readonly appVersion: string;
-  private readonly session: string;
-  private readonly firebaseToken?: string;
+  private readonly credentials: EditorCredentials;
   private readonly ops: EditorOps;
   private readonly http: HttpOptions;
 
   constructor(opts: BubbleEditorSessionOptions) {
-    this.session = opts.session;
-    this.firebaseToken = opts.firebaseToken;
+    this.credentials = opts.credentials ?? new EditorCredentials({ cookie: opts.session, firebaseToken: opts.firebaseToken });
     this.appId = opts.appId;
     this.appVersion = opts.appVersion;
     this.base = opts.base.replace(/\/+$/, "");
     this.ops = opts.ops ?? DEFAULT_EDITOR_OPS;
-    this.http = opts.http ?? {};
+    const inner = opts.http?.fetch ?? ((input, init) => globalThis.fetch(input, init)) satisfies FetchLike;
+    this.http = { ...opts.http, fetch: this.credentials.wrapFetch(inner) };
   }
 
   /**
@@ -469,7 +472,7 @@ export class BubbleEditorSession {
      */
     authHeaders(): Record<string, string> {
       const headers: Record<string, string> = {
-        Cookie: this.session,
+        Cookie: this.credentials.cookie,
         "User-Agent": BROWSER_UA,
         Origin: this.base,
         Referer: this.base + "/",
@@ -478,7 +481,8 @@ export class BubbleEditorSession {
         "sec-fetch-site": "same-origin",
         Accept: "application/json, text/plain, */*",
       };
-      if (this.firebaseToken) headers["meta-firebase_workflow"] = this.firebaseToken;
+      const firebaseToken = this.credentials.firebaseToken;
+      if (firebaseToken) headers["meta-firebase_workflow"] = firebaseToken;
       return headers;
     }
 
@@ -810,6 +814,11 @@ export class BubbleEditorSession {
     return this.run(op, { appname: this.appId });
   }
 
+  /** Situação da renovação das credenciais (sem valores). */
+  credentialStatus(): Record<string, unknown> {
+    return this.credentials.status();
+  }
+
   /**
    * Sonda leve: a sessão da conta responde?
    * Usado pelo `doctor` para dizer se a credencial de conta ainda vale.
@@ -825,6 +834,7 @@ export class BubbleEditorSession {
     }
     try {
       const spec = this.ops[op]!;
+      await this.credentials.ensureFresh();
       const raw = (await requestJson(
         this.resolveUrl(spec),
         {
@@ -934,6 +944,7 @@ export class BubbleEditorSession {
       );
     }
     const url = this.resolveUrl(spec, opts.vars ?? {});
+    await this.credentials.ensureFresh();
     try {
       const res = await requestJson(url, {
         method: spec.method,

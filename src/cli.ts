@@ -8,7 +8,8 @@ import { BubbleClient, type Constraint } from "./core/client.js";
 import { generateTypes } from "./core/codegen.js";
 import { exportToNdjson, writeDesignExport } from "./core/files.js";
 import { normalizeSwagger, type NormalizedSchema } from "./core/schema.js";
-import { createBubbleMcpServer, SERVER_VERSION } from "./mcp/server.js";
+import { createBubbleMcpServer, createSharedState, SERVER_VERSION } from "./mcp/server.js";
+import { editorCredentialsFromConfig } from "./core/editor-credentials.js";
 import { runClients } from "./cli-clients.js";
 
 const HELP = `bubble-bridge ${SERVER_VERSION} — Motor 1 (runtime) + Motor 3 (elementos)
@@ -152,6 +153,7 @@ async function main(argv: string[]): Promise<number> {
     const session = new BubbleEditorSession({
       session: cfgEditor.editorSession,
       firebaseToken: cfgEditor.editorFirebaseToken,
+      credentials: editorCredentialsFromConfig(cfgEditor, log),
       appId: cfgEditor.editorAppId,
       appVersion: editorAppVersion(cfgEditor),
       base: cfgEditor.editorBase,
@@ -289,7 +291,9 @@ async function main(argv: string[]): Promise<number> {
         await startRemote({ config: cfg, client, host, port, log });
         return -1; // o servidor HTTP mantém o processo vivo até SIGTERM
       }
-      const { server, tools } = createBubbleMcpServer({ config: cfg, client, audit: new AuditLog(cfg.auditLog) });
+      const shared = createSharedState(cfg, log);
+      shared.editorCredentials?.startAutoRenew();
+      const { server, tools } = createBubbleMcpServer({ config: cfg, client, audit: new AuditLog(cfg.auditLog), shared });
       if (cfg.mode !== "read-only") {
         const live = cfg.env === "live" ? (cfg.allowLiveWrites ? "LIVE COM ESCRITA LIBERADA" : "live bloqueado para escrita") : "test";
         log(`modo ${cfg.mode} (${live}); workflows liberados: ${cfg.workflowAllowlist.join(", ") || "nenhum"}`);
@@ -373,6 +377,7 @@ async function main(argv: string[]): Promise<number> {
           const session = new BubbleEditorSession({
             session: cfg.editorSession,
             firebaseToken: cfg.editorFirebaseToken,
+            credentials: editorCredentialsFromConfig(cfg, log),
             appId: cfg.editorAppId,
             appVersion: editorAppVersion(cfg),
             base: cfg.editorBase,
@@ -388,6 +393,7 @@ async function main(argv: string[]): Promise<number> {
               versao: editorAppVersion(cfg),
               sessao: "definida",
               operacoes: session.opNames(),
+              credenciais: session.credentialStatus(),
               ...probe,
             },
           });

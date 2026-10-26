@@ -17,7 +17,7 @@ client MCP ──HTTP + Bearer──▶ VM :8787 ──▶ container bridge ─�
 - **Environment variables:** use Advanced mode, cole `deploy/stack.env.example` e preencha.
   `BUBBLE_API_TOKEN` fica só aqui, nunca no git.
 
-**Opção B: Web editor.** Construa a imagem na VM com `docker build -t bubble-bridge:0.4.0 .`, cole
+**Opção B: Web editor.** Construa a imagem na VM com `docker build -t bubble-bridge:0.5.0 .`, cole
 `deploy/docker-compose.yml` sem o bloco `build:` e preencha as mesmas variáveis.
 
 **Porta: 8787** (fixa no compose). `BRIDGE_BIND_IP` é **obrigatório**: a porta só é publicada no
@@ -44,13 +44,17 @@ node dist/cli.js clients revoke hugo-opencode                  # vale na próxim
 ### Plano de design (editor)
 
 As tools de editor só aparecem com `BUBBLE_EDITOR_SESSION` **e** `BUBBLE_EDITOR_APP_ID` preenchidos
-na stack. Defina também `BUBBLE_EDITOR_FIREBASE_TOKEN`: sem ele, a escrita de design volta 401.
+na stack. Para a escrita, defina `BUBBLE_EDITOR_FIREBASE_REFRESH_TOKEN` e `BUBBLE_EDITOR_FIREBASE_API_KEY`:
+o container renova o JWT do Firebase sozinho e guarda o estado em `/data/editor-credentials.json`
+(como capturar: [credenciais-editor.md](credenciais-editor.md)). Sem eles, `BUBBLE_EDITOR_FIREBASE_TOKEN`
+vale ~1 h e depois a escrita volta 401.
 
 - `bubble_editor_discover` e `bubble_editor_read` funcionam a partir de `read-only`.
 - `bubble_editor_write` exige **admin** dos dois lados: `BUBBLE_MODE=admin` na stack e o client
   criado com `clients add <nome> --mode admin`.
-- A sessão alcança todos os apps editáveis da conta. Quando ela expirar, atualize a variável no
-  Portainer e faça o redeploy da stack.
+- A sessão alcança todos os apps editáveis da conta. Se o log mostrar `Firebase recusou o refresh token`
+  ou o cookie for revogado, atualize as variáveis no Portainer e faça o redeploy: o estado antigo do
+  volume é descartado sozinho quando as credenciais mudam.
 - Se usar `BUBBLE_EDITOR_OPS` como arquivo, coloque-o no volume, por exemplo em `/data/editor-ops.json`.
 
 ## 3. Conectar os clients

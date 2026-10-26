@@ -8,6 +8,7 @@ import { effectiveMode, type ClientIdentity } from "../core/clients.js";
 import { BULK_MAX, BubbleClient, CONSTRAINT_TYPES, MAX_PAGE_LIMIT, apiRootFor } from "../core/client.js";
 import { SENSITIVE_TYPE_RE, probeAnonymous, sweepAnonymous, sweepAnonymousWorkflows } from "../core/recon.js";
 import { fieldIndex, normalizeDesign, typeReferences } from "../core/design.js";
+import { editorCredentialsFromConfig, type EditorCredentials } from "../core/editor-credentials.js";
 import { BubbleEditorSession, canonicalJson, diffDesign, parseEditorOps, redactDesignSecrets, shrinkPath, type EditorChange } from "../core/editor.js";
 import {
   assertWritable,
@@ -42,7 +43,7 @@ import {
 } from "../core/design-write.js";
 
 export const SERVER_NAME = "bubble-bridge";
-export const SERVER_VERSION = "0.4.0";
+export const SERVER_VERSION = "0.5.0";
 
 /** Teto de bytes por resposta (mensagem JSON-RPC compacta evita truncamento do transporte). */
 export const MAX_OUTPUT_CHARS = 16_000;
@@ -134,10 +135,17 @@ export interface SharedState {
   limiter: InflightLimiter;
   swagger: { value: unknown; at: number };
   meta: { value: unknown; at: number };
+  /** Credenciais do editor, uma por processo: a renovação vale para todos os clients. */
+  editorCredentials?: EditorCredentials;
 }
 
-export function createSharedState(): SharedState {
-  return { limiter: new InflightLimiter(MAX_INFLIGHT), swagger: { value: null, at: 0 }, meta: { value: null, at: 0 } };
+export function createSharedState(config?: BridgeConfig, log?: (msg: string) => void): SharedState {
+  return {
+    limiter: new InflightLimiter(MAX_INFLIGHT),
+    swagger: { value: null, at: 0 },
+    meta: { value: null, at: 0 },
+    editorCredentials: config ? editorCredentialsFromConfig(config, log) : undefined,
+  };
 }
 
 const SWAGGER_TTL_MS = 60_000;
@@ -172,7 +180,8 @@ export function createBubbleMcpServer(deps: ServerDeps): { server: McpServer; to
   const { config, client, identity } = deps;
   const audit = deps.audit ?? new AuditLog(config.auditLog);
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
-  const { limiter, swagger, meta } = deps.shared ?? createSharedState();
+  const shared = deps.shared ?? createSharedState(config);
+  const { limiter, swagger, meta } = shared;
   const mode = identity ? effectiveMode(identity.mode, config.mode) : config.mode;
 
   /** Cache de 60 s do swagger: evitar refetch de ~500 KB em fatias seguidas de bubble_schema. */
@@ -304,6 +313,7 @@ export function createBubbleMcpServer(deps: ServerDeps): { server: McpServer; to
     return new BubbleEditorSession({
       session: config.editorSession,
       firebaseToken: config.editorFirebaseToken,
+      credentials: shared.editorCredentials,
       appId: config.editorAppId,
       appVersion: editorAppVersion(config),
       base: config.editorBase,
