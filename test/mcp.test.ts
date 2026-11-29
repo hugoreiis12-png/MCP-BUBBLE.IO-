@@ -54,13 +54,25 @@ function text(res: Awaited<ReturnType<Client["callTool"]>>): string {
  * `onWrite` roda quando o design é gravado — é o gancho para simular que o
  * contrato de design (/meta) mudou depois da escrita.
  */
-function fakeEditor(opts: { onWrite?: () => void } = {}) {
+function fakeEditor(opts: { onWrite?: () => void; exportBody?: string } = {}) {
   const calls: Array<{ method: string; url: string; body?: string }> = [];
   const fetchImpl: FetchLike = async (url, init) => {
     calls.push({ method: init?.method ?? "GET", url, body: typeof init?.body === "string" ? init.body : undefined });
     const path = new URL(url).pathname;
     if (path.endsWith("/_index")) return jsonRes({ last_change: "9", path_version_hash: "v9" });
-    if (path.endsWith(".bubble")) return new Response('{"pages":{"AAW":{}}}', { status: 200 });
+    if (path.endsWith(".bubble")) return new Response(opts.exportBody ?? '{"pages":{"AAW":{}}}', { status: 200 });
+    if (path === "/appeditor/get_workload_usage_by_date") {
+      return jsonRes([
+        { date: "2026-11-01T00:00:00.000Z", platform: "web", test_workload_used: 1, live_workload_used: 100, total_workload_used: 101 },
+        { date: "2026-11-01T00:00:00.000Z", platform: "unknown", test_workload_used: 0, live_workload_used: 20, total_workload_used: 20 },
+      ]);
+    }
+    if (path === "/appeditor/get_workload_usage_breakdown") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { tag1?: string | null };
+      return jsonRes(body.tag1
+        ? [{ tag: "wf1", workload_used: 90, activity_count: 9 }, { tag: "wf2", workload_used: 10, activity_count: 1 }]
+        : [{ tag: "schedule_api_event", workload_used: 60 }, { tag: "page", workload_used: 40 }]);
+    }
     if (path === "/appeditor/write") {
       opts.onWrite?.();
       return jsonRes({ last_change: "10" });
@@ -119,6 +131,7 @@ describe("servidor MCP", () => {
     const { tools } = await mcp.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
       "bubble_anonymous_read",
+      "bubble_audit_query",
       "bubble_config",
       "bubble_data_export",
       "bubble_design_read",
@@ -473,5 +486,60 @@ describe("tools de design e de exposição de workflows", () => {
     expect(data.schema_diff.mudou).toBe(false);
     expect(data.verificado).toBe(false);
     expect(data.nota).toMatch(/branch publicado/);
+  });
+});
+
+describe("tools de observabilidade e segurança", () => {
+  const design = JSON.stringify({
+    api: { k1: { id: "wf1", type: "APIEvent", properties: { wf_name: "sap_vendas", expose: true, auth_unecessary: true }, actions: { 0: { type: "LogIn" } } } },
+    pages: { p1: { name: "home", html: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhYmMxMjM0NSJ9.c2lnbmF0dXJlMTIzNDU2" } },
+  });
+  const editorFor = () => {
+    const editor = fakeEditor({ exportBody: design });
+    return { editor, opts: { session: "meta_test_u2main=abc", appId: "comprover", fetch: editor.fetchImpl } };
+  };
+
+  it("bubble_metrics resume o período e, por categoria, troca id por nome de workflow", async () => {
+    const { editor, opts } = editorFor();
+    const { mcp } = await connect("read-only", undefined, undefined, opts);
+    const geral = (await mcp.callTool({ name: "bubble_metrics", arguments: { dias: 7 } })).structuredContent as {
+      total_wu: number; ranking: Array<{ tag: string; participacao: number }>; diario: { total_live: number };
+    };
+    expect(geral.total_wu).toBe(100);
+    expect(geral.ranking.map((r) => [r.tag, r.participacao])).toEqual([["schedule_api_event", 60], ["page", 40]]);
+    expect(geral.diario.total_live).toBe(120);
+    // Sem export local, avisa; com export, resolve o nome.
+    const semNome = (await mcp.callTool({ name: "bubble_metrics", arguments: { categoria: "schedule_api_event" } })).structuredContent as { nota?: string };
+    expect(semNome.nota).toMatch(/bubble_editor_export/);
+    await mcp.callTool({ name: "bubble_editor_export", arguments: { head: 0 } });
+    const detalhe = (await mcp.callTool({ name: "bubble_metrics", arguments: { categoria: "schedule_api_event" } })).structuredContent as {
+      ranking: Array<{ tag: string; workflow?: { nome: string; publico: boolean } }>;
+    };
+    expect(detalhe.ranking[0]!.workflow).toEqual({ nome: "sap_vendas", publico: true, ignora_privacidade: false });
+    const corpo = editor.calls.find((c) => c.url.endsWith("/get_workload_usage_breakdown"))!.body!;
+    expect(JSON.parse(corpo)).toMatchObject({ appname: "comprover", granularity: "day", tag1: null });
+  });
+
+  it("bubble_security_audit grava o relatório e não devolve o segredo", async () => {
+    const { opts } = editorFor();
+    const { mcp, dir } = await connect("read-only", undefined, undefined, opts);
+    const res = await mcp.callTool({ name: "bubble_security_audit", arguments: { gravidade_minima: "high" } });
+    const out = res.structuredContent as { relatorio: string; resumo: { total: number }; findings: Array<{ regra: string }> };
+    expect(out.relatorio.startsWith(join(dir, "exports", "security"))).toBe(true);
+    expect(out.findings.map((f) => f.regra).sort()).toEqual(["segredo-embutido", "workflow-publico"]);
+    expect(text(res)).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+    expect(await readFile(out.relatorio, "utf8")).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+  });
+
+  it("bubble_audit_query enxerga as chamadas anteriores, com erros e latência", async () => {
+    const { opts } = editorFor();
+    const { mcp } = await connect("read-only", undefined, undefined, opts);
+    await mcp.callTool({ name: "bubble_config", arguments: {} });
+    await mcp.callTool({ name: "bubble_editor_read", arguments: { paths: ["settings"] } });
+    const out = (await mcp.callTool({ name: "bubble_audit_query", arguments: {} })).structuredContent as {
+      total: number; por_tool: Array<{ tool: string; chamadas: number }>;
+    };
+    expect(out.total).toBe(2);
+    expect(out.por_tool.map((t) => t.tool).sort()).toEqual(["bubble_config", "bubble_editor_read"]);
   });
 });

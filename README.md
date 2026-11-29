@@ -88,6 +88,9 @@ No editor do Bubble (Settings > API): habilite a Data API para os tipos desejado
 | `bubble_workflow_api_create` | admin | Cria backend workflow: APIEvent + CustomEvent emparelhado + TriggerCustomEvent + índices |
 | `bubble_workflow_api_edit` | admin | Edita backend workflow existente (rename, expose, auth, parâmetro, action) por id ou `wf_name` |
 | `bubble_workflow_page_create` | admin | Cria workflow de página (`pages.<id>.workflows.<novoId>`) com evento e actions |
+| `bubble_metrics` | read-only | Consumo de Workload Units (aba Logs > App metrics): série diária, picos anormais e ranking por categoria; com `categoria`, os ids viram nomes de workflow |
+| `bubble_security_audit` | read-only | Auditoria estática do `.bubble`: privacidade, workflows públicos, segredos embutidos, API Connector sem Private, Swagger, CSP. Grava o relatório em `BUBBLE_EXPORT_DIR/security/` |
+| `bubble_audit_query` | read-only | Filtra o log de auditoria da bridge (tool, ambiente, erro, período, duração) e agrega p50/p95 por tool |
 
 Respostas valem `structuredContent` + texto compacto; **teto de 16 KB por resposta** (arrays grandes são cortados e marcados `_truncated`) e **fila de 6 chamadas em voo** para não rajada na Data API. As tools `bubble_data_query`, `bubble_data_get` e `bubble_schema_discover` da v0.2 foram substituídas por `bubble_query` e `bubble_schema`.
 
@@ -280,6 +283,26 @@ ainda workflows públicos que **emitem token de sessão** (`login_nativo`,
 `logar_cliente`) e um que **troca senha sem autenticação** (`trocar_senha`).
 `bubble_workflow_exposure_audit` lista isso (`declared`, sem tráfego de escrita) e
 confirma com POST anônimo (`active`).
+
+## Observabilidade e segurança (v0.6)
+
+**Métricas (`bubble_metrics`)** usam duas operações do editor medidas na aba Logs —
+`workload_by_date` e `workload_breakdown` (POST, só leitura). Sem `categoria`, devolve a
+série diária de test e live, os dias acima de média + 2 desvios e a fatia de cada
+categoria (`schedule_api_event`, `api`, `elasticsearch`, `workflow`, `page`...). Com
+`categoria`, desce um nível; os ids de workflow são resolvidos pelo export local mais
+recente (rode `bubble_editor_export` antes).
+
+**Auditoria (`bubble_security_audit`)** lê o `.bubble` sem tráfego contra o app. A
+gravidade de um segredo depende de para onde ele vai: páginas, reutilizáveis e
+`settings.client_safe` chegam ao navegador; workflows de backend ficam no servidor; valores
+Private do API Connector ficam em `settings.secure` (o lugar certo — viram só um aviso de
+que o export os contém). A tool nunca devolve o valor de um segredo, só onde está e um
+sha256 curto. O relatório completo vai para `BUBBLE_EXPORT_DIR/security/` (permissão 600,
+fora do Git).
+
+**Pendente:** logs do servidor. A busca da aba Logs > Server logs não sai por HTTP nas
+capturas (provavelmente WebSocket); falta mapear o protocolo antes de criar a tool.
 
 ## Servir por HTTP (execução remota)
 

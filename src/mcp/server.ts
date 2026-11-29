@@ -1,6 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { readFileSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { editorAppVersion, modeRank, redactedConfig, type BridgeConfig, type BubbleEnv, type Mode } from "../config.js";
 import { AuditLog } from "../core/audit.js";
@@ -22,6 +24,15 @@ import {
 } from "../core/writes.js";
 import { BubbleApiError } from "../core/errors.js";
 import { exportToNdjson, writeDesignExport } from "../core/files.js";
+import {
+  backendWorkflowIndex,
+  latestDesignExport,
+  queryAudit,
+  rankBreakdown,
+  summarizeDaily,
+  type WorkflowInfo,
+} from "../core/observability.js";
+import { auditDesign, SEVERITY_RANK, summarizeFindings, type Severity } from "../core/security-audit.js";
 import { normalizeSwagger, type NormalizedSchema } from "../core/schema.js";
 import {
   applyPageDeploy,
@@ -75,7 +86,7 @@ export class InflightLimiter {
   }
 }
 
-const INFLIGHT_KEYS = new Set(["records", "results", "vazamentos", "errors", "types", "workflows", "ids_sample", "previews", "snapshot"]);
+const INFLIGHT_KEYS = new Set(["records", "results", "vazamentos", "errors", "types", "workflows", "ids_sample", "previews", "snapshot", "findings", "ranking", "serie"]);
 
 /**
  * Reduz o dado até caber no teto de caracteres: corta ao meio (até 4 vezes) a
@@ -1027,6 +1038,169 @@ export function createBubbleMcpServer(deps: ServerDeps): { server: McpServer; to
                       data: n.data,
                     })),
                   },
+                  untrusted: false,
+                };
+              }),
+          ),
+      },
+    );
+  }
+
+  /**
+   * Design exportado mais recente, parseado uma vez por arquivo: o `.bubble`
+   * passa de 50 MB e serve tanto à auditoria quanto aos nomes das métricas.
+   */
+  let designCache: { file: string; design: unknown } | undefined;
+  async function localDesign(fresh: boolean): Promise<{ file: string; design: unknown }> {
+    let file = fresh ? undefined : await latestDesignExport(config.exportDir, config.editorAppId!);
+    if (!file) {
+      const raw = await editorSession().exportDesign();
+      file = (await writeDesignExport(raw, config.exportDir, config.editorAppId!, editorAppVersion(config))).file;
+    }
+    if (designCache?.file !== file) designCache = { file, design: JSON.parse(await readFile(file, "utf8")) };
+    return designCache;
+  }
+
+  /** Período das métricas: os últimos `dias` dias, de meia-noite UTC até amanhã. */
+  function lastDays(dias: number): { start: string; end: string } {
+    const end = new Date();
+    end.setUTCHours(0, 0, 0, 0);
+    end.setUTCDate(end.getUTCDate() + 1);
+    const start = new Date(end.getTime() - dias * 86_400_000);
+    return { start: start.toISOString(), end: end.toISOString() };
+  }
+
+  specs.push({
+    name: "bubble_audit_query",
+    minMode: "read-only",
+    localOnly: true,
+    register: (s) =>
+      s.registerTool(
+        "bubble_audit_query",
+        {
+          title: "Consultar o log de auditoria da bridge",
+          description:
+            "Filtra o log JSONL de cada chamada desta bridge (BUBBLE_AUDIT_LOG) por tool, ambiente, sucesso, período e duração, " +
+            "e agrega chamadas, erros e latência p50/p95 por tool. Mostra o que foi feito no app e onde a bridge está lenta. Só lê.",
+          inputSchema: {
+            tool: z.string().min(1).optional().describe("Só esta tool (ex.: bubble_query)"),
+            ok: z.boolean().optional().describe("true = só sucessos; false = só erros"),
+            env: z.enum(["test", "live"]).optional(),
+            desde: z.string().optional().describe("ISO 8601: só chamadas a partir deste instante"),
+            min_ms: z.number().int().min(0).optional().describe("Só chamadas que levaram pelo menos isso (gargalos)"),
+            limit: z.number().int().min(1).max(200).default(20).describe("Quantas entradas recentes devolver"),
+          },
+          annotations: { ...readOnly, openWorldHint: false },
+        },
+        async ({ tool, ok, env, desde, min_ms, limit }) =>
+          run("bubble_audit_query", tool ?? "audit", async () => {
+            if (!config.auditLog) throw new Error("BUBBLE_AUDIT_LOG não está configurado: não há log para consultar.");
+            const text = await readFile(config.auditLog, "utf8").catch(() => "");
+            const res = queryAudit(text, { tool, ok, env, since: desde, minMs: min_ms, limit });
+            return { data: { arquivo: config.auditLog, ...res }, items: res.filtradas, untrusted: false };
+          }),
+      ),
+  });
+
+  if (hasEditor) {
+    specs.push(
+      {
+        name: "bubble_metrics",
+        minMode: "read-only",
+        register: (s) =>
+          s.registerTool(
+            "bubble_metrics",
+            {
+              title: "Métricas de consumo (Workload Units)",
+              description:
+                "Consumo de WU do app, como na aba Logs > App metrics do editor. Sem categoria: série diária (test e live), " +
+                "picos anormais (acima de média + 2 desvios) e ranking das categorias (schedule_api_event, api, elasticsearch, " +
+                "workflow, page...). Com categoria: ranking dos itens dentro dela — em schedule_api_event, api e workflow os ids " +
+                "viram nomes de workflow (com o export local mais recente), apontando o gargalo. Só lê.",
+              inputSchema: {
+                dias: z.number().int().min(1).max(90).default(30).describe("Janela até hoje"),
+                categoria: z.string().min(1).optional().describe("Desce um nível, ex.: schedule_api_event, elasticsearch"),
+                subcategoria: z.string().min(1).optional().describe("Desce mais um nível dentro da categoria"),
+                top: z.number().int().min(1).max(100).default(15),
+              },
+              annotations: readOnly,
+            },
+            async ({ dias, categoria, subcategoria, top }) =>
+              run("bubble_metrics", categoria ?? "app", async () => {
+                const session = editorSession();
+                const range = lastDays(dias);
+                const rows = await session.workloadBreakdown(range, categoria, subcategoria);
+                let nomes: Map<string, WorkflowInfo> | undefined;
+                let nota: string | undefined;
+                if (categoria) {
+                  const local = await latestDesignExport(config.exportDir, config.editorAppId!);
+                  if (local) nomes = backendWorkflowIndex((await localDesign(false)).design);
+                  else nota = "sem export local do design: rode bubble_editor_export para ver nomes em vez de ids";
+                }
+                const ranking = rankBreakdown(rows, nomes).slice(0, top);
+                const diario = categoria ? undefined : summarizeDaily(await session.workloadByDate(range));
+                return {
+                  data: {
+                    periodo: range,
+                    categoria: categoria ?? "todas",
+                    ...(subcategoria ? { subcategoria } : {}),
+                    total_wu: Math.round(rows.reduce((a, r) => a + r.workload_used, 0)),
+                    ranking,
+                    ...(diario ? { diario: { ...diario, serie: undefined }, serie: diario.serie } : {}),
+                    ...(nota ? { nota } : {}),
+                  },
+                  items: rows.length,
+                  untrusted: false,
+                };
+              }),
+          ),
+      },
+      {
+        name: "bubble_security_audit",
+        minMode: "read-only",
+        localOnly: true,
+        register: (s) =>
+          s.registerTool(
+            "bubble_security_audit",
+            {
+              title: "Auditoria de segurança do design",
+              description:
+                "Analisa o export do design (.bubble) sem tráfego contra o app: privacidade \"everyone\" em campos sensíveis, " +
+                "workflows de backend públicos (com login, exclusão ou escrita), segredos embutidos em páginas e reutilizáveis " +
+                "(vão para o navegador), API Connector sem Private, campos com senha em texto, Swagger público, CSP permissiva e " +
+                "páginas restritas. Nunca devolve o valor de um segredo, só onde está e um sha256 curto. Grava o relatório completo " +
+                "em BUBBLE_EXPORT_DIR/security/.",
+              inputSchema: {
+                fonte: z.enum(["ultimo_export", "export_novo"]).default("ultimo_export")
+                  .describe("ultimo_export reaproveita o .bubble local mais recente; export_novo baixa o design de novo"),
+                gravidade_minima: z.enum(["critical", "high", "medium", "low", "info"]).default("medium"),
+                regra: z.string().min(1).optional().describe("Só esta regra (ex.: workflow-publico, segredo-embutido)"),
+                limit: z.number().int().min(1).max(200).default(40),
+              },
+              annotations: { ...readOnly, readOnlyHint: false, idempotentHint: false }, // grava o relatório local
+            },
+            async ({ fonte, gravidade_minima, regra, limit }) =>
+              run("bubble_security_audit", regra ?? "design", async () => {
+                const { file, design } = await localDesign(fonte === "export_novo");
+                const all = auditDesign(design);
+                const dir = resolve(config.exportDir, "security");
+                await mkdir(dir, { recursive: true });
+                const report = join(dir, `${config.editorAppId}-${new Date().toISOString().replace(/[:.]/g, "-")}.json`);
+                await writeFile(report, JSON.stringify({ fonte: file, gerado_em: new Date().toISOString(), findings: all }, null, 2), { mode: 0o600 });
+                const findings = all
+                  .filter((f) => SEVERITY_RANK[f.gravidade] >= SEVERITY_RANK[gravidade_minima as Severity])
+                  .filter((f) => !regra || f.regra === regra);
+                return {
+                  data: {
+                    fonte: file,
+                    relatorio: report,
+                    resumo: summarizeFindings(all),
+                    filtro: { gravidade_minima, ...(regra ? { regra } : {}) },
+                    mostrando: Math.min(limit, findings.length),
+                    de: findings.length,
+                    findings: findings.slice(0, limit),
+                  },
+                  items: findings.length,
                   untrusted: false,
                 };
               }),

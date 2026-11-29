@@ -370,7 +370,34 @@ export const DEFAULT_EDITOR_OPS: EditorOps = {
   // colidir com os do editor humano.
   check_uids: { method: "POST", path: "/appeditor/check_count" },
   set_uids: { method: "POST", path: "/appeditor/set_count" },
+  // Métricas da aba Logs (App metrics): só leitura, apesar do POST.
+  workload_by_date: { method: "POST", path: "/appeditor/get_workload_usage_by_date" },
+  workload_breakdown: { method: "POST", path: "/appeditor/get_workload_usage_breakdown" },
 };
+
+/** Período das métricas de workload, em ISO 8601. */
+export interface WorkloadRange {
+  start: string;
+  end: string;
+  granularity?: "day" | "hour";
+}
+
+/** Consumo de WU de um dia (uma linha por plataforma). */
+export interface WorkloadDay {
+  date: string;
+  platform: string;
+  test_workload_used: number;
+  live_workload_used: number;
+  total_workload_used: number;
+}
+
+/** Consumo de WU por categoria; com `tag1`, por item dentro da categoria. */
+export interface WorkloadTag {
+  tag: string;
+  workload_used: number;
+  activity_count?: number;
+  activity_count_label?: string;
+}
 
 /** Uma alteração de design a aplicar: caminho (forma humana) + valor. */
 export interface EditorChange {
@@ -793,6 +820,33 @@ export class BubbleEditorSession {
     if (!op) throw new Error("Nenhuma operação de leitura de mudanças aprovada (BUBBLE_EDITOR_OPS).");
     const res = (await this.run(op, undefined, { raw: true, vars: { since: String(since), session: sessionId } })) as unknown[];
     return Array.isArray(res) ? res : [];
+  }
+
+  /** Consumo de WU por dia no período (test e live), como o gráfico da aba Logs. */
+  async workloadByDate(range: WorkloadRange): Promise<WorkloadDay[]> {
+    const res = await this.run("workload_by_date", this.workloadBody(range));
+    return Array.isArray(res) ? (res as WorkloadDay[]) : [];
+  }
+
+  /** Consumo de WU por categoria; `tag1`/`tag2` descem um nível (ex.: workflow dentro de schedule_api_event). */
+  async workloadBreakdown(range: WorkloadRange, tag1?: string, tag2?: string): Promise<WorkloadTag[]> {
+    const res = await this.run("workload_breakdown", {
+      ...this.workloadBody(range),
+      tag1: tag1 ?? null,
+      tag2: tag2 ?? null,
+      platformToggleValue: "web_and_mobile",
+      hasOnlyOneApp: false,
+    });
+    return Array.isArray(res) ? (res as WorkloadTag[]) : [];
+  }
+
+  private workloadBody(range: WorkloadRange): Record<string, unknown> {
+    return {
+      appname: this.appId,
+      start_date_in_iso_format: range.start,
+      end_date_in_iso_format: range.end,
+      granularity: range.granularity ?? "day",
+    };
   }
 
   /** Exporta o design inteiro (o mesmo arquivo `.bubble` do botão "Export"). */
