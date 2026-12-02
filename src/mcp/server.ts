@@ -148,6 +148,14 @@ export interface SharedState {
   meta: { value: unknown; at: number };
   /** Credenciais do editor, uma por processo: a renovação vale para todos os clients. */
   editorCredentials?: EditorCredentials;
+  /** Ids reservados no dry-run de design: precisam chegar à execução, que é outra requisição. */
+  planAllocations: Map<string, PlanAllocation>;
+}
+
+export interface PlanAllocation {
+  ids: string[];
+  idCounter?: number;
+  at: number;
 }
 
 export function createSharedState(config?: BridgeConfig, log?: (msg: string) => void): SharedState {
@@ -156,6 +164,7 @@ export function createSharedState(config?: BridgeConfig, log?: (msg: string) => 
     swagger: { value: null, at: 0 },
     meta: { value: null, at: 0 },
     editorCredentials: config ? editorCredentialsFromConfig(config, log) : undefined,
+    planAllocations: new Map(),
   };
 }
 
@@ -372,7 +381,7 @@ export function createBubbleMcpServer(deps: ServerDeps): { server: McpServer; to
    * alocação do dry-run sem carregar estado entre chamadas — e os ids que o
    * operador revisou são exatamente os que são escritos.
    */
-  const planAllocations = new Map<string, { ids: string[]; idCounter?: number; at: number }>();
+  const { planAllocations } = shared;
 
   interface DesignWriteFlow {
     /** Quantos ids de nó a escrita consome (nós + actions + filhos). */
